@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ミニバッチSGD：なぜ全体最適に辿り着けるのか</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: 'Meiryo', 'Hiragino Sans', sans-serif;
+  background: #111827;
+  color: #e5e7eb;
+  padding: 16px;
+}
+h1 {
+  text-align: center;
+  font-size: 1.25em;
+  color: #60a5fa;
+  margin-bottom: 4px;
+}
+.subtitle {
+  text-align: center;
+  font-size: 0.8em;
+  color: #9ca3af;
+  margin-bottom: 14px;
+}
+.panels {
+  display: flex;
+  gap: 10px;
+  justify-content: center;
+  flex-wrap: wrap;
+}
+.panel {
+  background: #1f2937;
+  border-radius: 10px;
+  padding: 8px 8px 6px;
+}
+.panel-title {
+  font-size: 0.75em;
+  color: #93c5fd;
+  text-align: center;
+  margin-bottom: 5px;
+  font-weight: bold;
+}
+canvas { display: block; border-radius: 5px; }
+
+.legend {
+  display: flex;
+  gap: 14px;
+  justify-content: center;
+  flex-wrap: wrap;
+  margin-top: 9px;
+  font-size: 0.74em;
+  color: #9ca3af;
+}
+.li { display: flex; align-items: center; gap: 4px; }
+.dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+.line-gd  { width: 20px; height: 3px; background: #60a5fa; display: inline-block; }
+.line-sgd { width: 20px; height: 3px; background: #fb923c;
+  background-image: repeating-linear-gradient(90deg,#fb923c 0,#fb923c 4px,transparent 4px,transparent 8px);
+  display: inline-block; }
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  justify-content: center;
+  align-items: center;
+  margin-top: 12px;
+}
+.sg {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+.sg label { font-size: 0.78em; color: #9ca3af; }
+.sg span  { font-size: 0.82em; color: #60a5fa; font-weight: bold; }
+input[type="range"] { width: 120px; accent-color: #60a5fa; }
+
+button {
+  padding: 8px 16px;
+  border: none;
+  border-radius: 7px;
+  cursor: pointer;
+  font-size: 0.82em;
+  font-weight: bold;
+}
+#btnStep  { background: #1e3a5f; color: #93c5fd; border: 1px solid #3b82f6; }
+#btnAuto  { background: #991b1b; color: #fecaca; }
+#btnAuto.on { background: #92400e; color: #fde68a; }
+#btnReset { background: #374151; color: #d1d5db; }
+
+.stats-wrap { display: flex; justify-content: center; margin-top: 10px; }
+.stats {
+  background: #1f2937;
+  border-radius: 7px;
+  padding: 7px 14px;
+  font-size: 0.76em;
+  color: #9ca3af;
+  text-align: center;
+  max-width: 880px;
+  width: 100%;
+}
+
+.expl {
+  max-width: 880px;
+  margin: 9px auto 0;
+  background: #1f2937;
+  border-left: 3px solid #f59e0b;
+  border-radius: 0 8px 8px 0;
+  padding: 9px 14px;
+  font-size: 0.8em;
+  line-height: 1.75;
+  color: #d1d5db;
+}
+</style>
+</head>
+<body>
+
+<h1>ミニバッチSGD：局所最適を抜け出して全体最適へ</h1>
+<p class="subtitle">ミニバッチ勾配の「ばらつき（分散 ∝ 1/バッチサイズ）」が局所最適脱出のカギ — 全データGDとの違いを観察しよう</p>
+
+<div class="panels">
+  <div class="panel">
+    <div class="panel-title">① データ空間（橙 = 今回のミニバッチ）</div>
+    <canvas id="cvD" width="268" height="268"></canvas>
+  </div>
+  <div class="panel">
+    <div class="panel-title">② ミニバッチの損失面と勾配方向</div>
+    <canvas id="cvL" width="268" height="268"></canvas>
+  </div>
+  <div class="panel">
+    <div class="panel-title">③ 全データGD ／ ミニバッチSGD の軌跡比較</div>
+    <canvas id="cvT" width="268" height="268"></canvas>
+  </div>
+</div>
+
+<div class="legend">
+  <span class="li"><span class="dot" style="background:#60a5fa"></span>クラスタA（20点・大域最適）</span>
+  <span class="li"><span class="dot" style="background:#f87171"></span>クラスタB（10点・局所最適）</span>
+  <span class="li"><span class="dot" style="background:#fbbf24"></span>今回のミニバッチ</span>
+  <span class="li"><span class="line-gd"></span>全データGD（青）</span>
+  <span class="li"><span class="line-sgd"></span>ミニバッチSGD（橙破線）</span>
+  <span class="li"><span class="dot" style="background:#4ade80"></span>勾配の逆方向（更新先）</span>
+  <span class="li" style="color:#fbbf24">■ 赤い山 = クラスタ間のバリア（局所最適を生み出す損失の山）</span>
+  <span class="li" style="color:#a78bfa">★ SGDの揺らぎ（分散）∝ 1/バッチサイズ — 小バッチほど脱出しやすい</span>
+</div>
+
+<div class="controls">
+  <div class="sg">
+    <label>バッチサイズ: <span id="vBS">4</span>点 / 30点</label>
+    <input type="range" id="sBS" min="1" max="30" value="4">
+  </div>
+  <div class="sg">
+    <label>学習率 η = <span id="vLR">0.25</span></label>
+    <input type="range" id="sLR" min="1" max="30" value="25">
+  </div>
+  <button id="btnStep">1ステップ進む</button>
+  <button id="btnAuto">▶ 自動再生</button>
+  <button id="btnReset">↺ リセット</button>
+</div>
+
+<div class="stats-wrap">
+  <div class="stats" id="stats">ステップ: 0</div>
+</div>
+
+<div class="expl" id="expl">
+  <strong style="color:#fbbf24">📌 使い方：</strong>
+  θ の出発点はクラスタB（局所最適）の付近です。②③の赤い山がクラスタ間のバリアです。<br>
+  <strong>なぜSGDは脱出できるのか？</strong> ミニバッチ勾配は全体勾配の不偏推定量ですが、<em>分散（ばらつき）</em>があります。
+  その分散は <strong>1/バッチサイズ</strong> に比例します。バッチが小さいほど大きなランダム揺らぎが加わり、
+  バリアを偶然越えるきっかけになります。全データGD（バッチサイズ=30）は揺らぎが非常に小さく、バリアに阻まれたまま動けません。<br>
+  <em>（η=0.25、<strong>バッチサイズ2〜4を推奨</strong>。1000ステップで脱出を確認できます。バッチサイズ30にすると全データGDと同じ振る舞いになります）</em>
+</div>
+
+<script>
+'use strict';
+
+// ─────────────────────────────────────────────
+// 設定
+// ─────────────────────────────────────────────
+const CW = 268, CH = 268;
+const PMIN = -2.6, PMAX = 2.6;
+const SIGMA = 0.8;   // データ項のバンド幅
+const GRID  = 50;
+const MAX_STEPS = 1000;
+
+// クラスタ中心
+const CA = { x: -1.0, y: -0.3, n: 20 }; // 大域最適付近（大）
+const CB = { x:  1.0, y:  0.3, n: 10 }; // 局所最適付近（小）
+
+// ── バリア（クラスタ間の損失が高い山） ──────────────────
+// lam=0.16, sigma=0.50 で、全データGDの勾配をほぼ相殺する強さに調整
+const BAR = { cx: 0.0, cy: 0.0, sigma: 0.50, lam: 0.16 };
+
+// 開始位置（クラスタB付近・局所最適寄り）
+const INIT = [1.4, 0.6];
+
+// ── ミニバッチ勾配ノイズスケール ──────────────────────
+// 実際のSGDではミニバッチ勾配の分散 ∝ 1/バッチサイズ。
+// NOISE_SCALE / √b がその標準偏差を表す（全データGDでは b=30 → 小さい）。
+const NOISE_SCALE = 0.50;
+
+// ─────────────────────────────────────────────
+// ユーティリティ
+// ─────────────────────────────────────────────
+// Box-Muller 正規乱数
+const randn = () => {
+  let u, v;
+  do { u = Math.random(); } while (u === 0);
+  do { v = Math.random(); } while (v === 0);
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+};
+
+// パラメータ空間 → キャンバス座標
+const px = v => (v - PMIN) / (PMAX - PMIN) * CW;
+const py = v => CH - (v - PMIN) / (PMAX - PMIN) * CH;  // y 軸反転
+
+// Fisher-Yates シャッフル（元配列を破壊しない）
+const shuffled = arr => {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+};
+
+// ─────────────────────────────────────────────
+// データ生成
+// ─────────────────────────────────────────────
+let allData = [];
+
+const makeData = () => {
+  allData = [];
+  for (let i = 0; i < CA.n; i++)
+    allData.push({ x: CA.x + randn()*0.32, y: CA.y + randn()*0.32, g: 'A' });
+  for (let i = 0; i < CB.n; i++)
+    allData.push({ x: CB.x + randn()*0.32, y: CB.y + randn()*0.32, g: 'B' });
+};
+
+// ─────────────────────────────────────────────
+// バリア項（損失に上乗せする山）
+//   L_bar(θ) = λ・exp(−‖θ − c‖² / 2σ_b²)
+//   → クラスタ間の原点付近に高い損失の山を作る
+//   ∂L_bar/∂θ = λ・exp(…)・(−(θ−c)/σ_b²)
+// ─────────────────────────────────────────────
+const barLoss = th => {
+  const dx = th[0]-BAR.cx, dy = th[1]-BAR.cy;
+  return BAR.lam * Math.exp(-(dx*dx+dy*dy)/(2*BAR.sigma*BAR.sigma));
+};
+const barGrad = th => {
+  const dx = th[0]-BAR.cx, dy = th[1]-BAR.cy;
+  const w = BAR.lam * Math.exp(-(dx*dx+dy*dy)/(2*BAR.sigma*BAR.sigma));
+  return [-w*dx/(BAR.sigma*BAR.sigma), -w*dy/(BAR.sigma*BAR.sigma)];
+};
+
+// ─────────────────────────────────────────────
+// 損失・勾配（データ項 + バリア項）
+//   データ項: L_i(θ) = −exp(−‖θ − d_i‖² / 2σ²)
+//   → θ が d_i に近いほど損失が低い
+//   勾配 ∂L_i/∂θ = exp(…)・(θ − d_i)/σ²
+//   → 勾配降下でθがデータ点に引き寄せられる
+// ─────────────────────────────────────────────
+const lossAt = (th, pts) => {
+  let s = 0;
+  for (const p of pts) {
+    const dx = th[0] - p.x, dy = th[1] - p.y;
+    s += -Math.exp(-(dx*dx + dy*dy) / (2 * SIGMA * SIGMA));
+  }
+  return s / pts.length + barLoss(th);
+};
+
+const gradAt = (th, pts) => {
+  let gx = 0, gy = 0;
+  for (const p of pts) {
+    const dx = th[0] - p.x, dy = th[1] - p.y;
+    const w = Math.exp(-(dx*dx + dy*dy) / (2 * SIGMA * SIGMA));
+    gx += w * dx / (SIGMA * SIGMA);
+    gy += w * dy / (SIGMA * SIGMA);
+  }
+  const bg = barGrad(th);
+  gx = gx / pts.length + bg[0];
+  gy = gy / pts.length + bg[1];
+
+  // ミニバッチ勾配には分散（不確かさ）が伴う: std ∝ NOISE_SCALE / √バッチサイズ
+  // 全データGD（pts=allData）は全データを使うため勾配は確定的（ノイズなし）
+  // ミニバッチほど大きなノイズ → 局所解脱出のカギ
+  if (pts.length < allData.length) {
+    const ns = NOISE_SCALE / Math.sqrt(pts.length);
+    gx += ns * randn();
+    gy += ns * randn();
+  }
+
+  return [gx, gy];
+};
+
+// ─────────────────────────────────────────────
+// 損失グリッド（ヒートマップ用）
+//   i=0 → キャンバス上端 → ty=PMAX（y軸反転に合わせる）
+// ─────────────────────────────────────────────
+const makeGrid = pts => {
+  const g = [];
+  for (let i = 0; i < GRID; i++) {
+    const row = [];
+    const ty = PMAX - (i + 0.5) / GRID * (PMAX - PMIN);
+    for (let j = 0; j < GRID; j++) {
+      const tx = PMIN + (j + 0.5) / GRID * (PMAX - PMIN);
+      row.push(lossAt([tx, ty], pts));
+    }
+    g.push(row);
+  }
+  return g;
+};
+
+// ─────────────────────────────────────────────
+// カラーマップ（青=低損失 → 赤=高損失）
+// ─────────────────────────────────────────────
+const CMAP = [
+  [0,  80, 220],   // 0.00: 青（低損失）
+  [0, 200, 160],   // 0.25: シアン
+  [40, 210,  40],  // 0.50: 緑
+  [220, 200,  0],  // 0.75: 黄
+  [220,  30,  30], // 1.00: 赤（高損失）
+];
+const heatColor = (val, lo, hi) => {
+  const t = Math.max(0, Math.min(1, (val - lo) / (hi - lo + 1e-9)));
+  const seg = Math.min(3, Math.floor(t * 4));
+  const f = t * 4 - seg;
+  const c0 = CMAP[seg], c1 = CMAP[seg + 1];
+  return `rgb(${Math.round(c0[0]+(c1[0]-c0[0])*f)},${Math.round(c0[1]+(c1[1]-c0[1])*f)},${Math.round(c0[2]+(c1[2]-c0[2])*f)})`;
+};
+
+// ─────────────────────────────────────────────
+// 描画ヘルパー
+// ─────────────────────────────────────────────
+const drawGrid = ctx => {
+  ctx.strokeStyle = 'rgba(255,255,255,0.1)';
+  ctx.lineWidth = 0.5;
+  for (let v = -2; v <= 2; v++) {
+    ctx.beginPath(); ctx.moveTo(px(v), 0);  ctx.lineTo(px(v), CH); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, py(v));  ctx.lineTo(CW, py(v)); ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(255,255,255,0.22)';
+  ctx.font = '9px sans-serif';
+  ctx.fillText('θ₁ →', CW - 30, CH / 2 + 10);
+  ctx.save(); ctx.translate(CW/2 - 8, 20); ctx.rotate(-Math.PI/2);
+  ctx.fillText('θ₂ →', 0, 0); ctx.restore();
+};
+
+const drawHeatmap = (ctx, grid, alpha = 1) => {
+  let lo = Infinity, hi = -Infinity;
+  for (const row of grid) for (const v of row) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  const cw = CW / GRID, ch = CH / GRID;
+  ctx.globalAlpha = alpha;
+  for (let i = 0; i < GRID; i++)
+    for (let j = 0; j < GRID; j++) {
+      ctx.fillStyle = heatColor(grid[i][j], lo, hi);
+      ctx.fillRect(j * cw, i * ch, Math.ceil(cw) + 1, Math.ceil(ch) + 1);
+    }
+  ctx.globalAlpha = 1;
+};
+
+const drawDot = (ctx, th, fill, r = 7) => {
+  ctx.beginPath();
+  ctx.arc(px(th[0]), py(th[1]), r, 0, Math.PI * 2);
+  ctx.fillStyle = fill; ctx.fill();
+  ctx.strokeStyle = 'white'; ctx.lineWidth = 1.5; ctx.stroke();
+};
+
+const drawArrow = (ctx, x1, y1, x2, y2, color, lw = 2.5) => {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len = Math.sqrt(dx*dx + dy*dy);
+  if (len < 1) return;
+  ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = lw;
+  ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+  const ang = Math.atan2(dy, dx), al = 9;
+  ctx.beginPath();
+  ctx.moveTo(x2, y2);
+  ctx.lineTo(x2 - al*Math.cos(ang-0.4), y2 - al*Math.sin(ang-0.4));
+  ctx.lineTo(x2 - al*Math.cos(ang+0.4), y2 - al*Math.sin(ang+0.4));
+  ctx.closePath(); ctx.fill();
+};
+
+const drawPath = (ctx, path, color, dashed) => {
+  if (path.length < 2) return;
+  ctx.strokeStyle = color; ctx.lineWidth = 2;
+  ctx.setLineDash(dashed ? [5, 4] : []);
+  ctx.beginPath();
+  ctx.moveTo(px(path[0][0]), py(path[0][1]));
+  for (let i = 1; i < path.length; i++)
+    ctx.lineTo(px(path[i][0]), py(path[i][1]));
+  ctx.stroke();
+  ctx.setLineDash([]);
+};
+
+// ─────────────────────────────────────────────
+// 状態
+// ─────────────────────────────────────────────
+let tSGD, tGD, batch, bGrid, fGrid, pathSGD, pathGD, stepN;
+
+const getBs = () => parseInt(document.getElementById('sBS').value);
+const getLR = () => parseInt(document.getElementById('sLR').value) * 0.01;
+
+const sampleBatch = () => {
+  const idx = shuffled([...Array(allData.length).keys()]);
+  return idx.slice(0, getBs()).map(i => allData[i]);
+};
+
+const clamp = v => Math.max(PMIN, Math.min(PMAX, v));
+
+// データ生成と全損失グリッドの計算（ページ読み込み時のみ呼ぶ）
+const initData = () => {
+  makeData();
+  fGrid = makeGrid(allData);  // ③のヒートマップ：データが変わらなければ一定
+};
+
+// 最適化状態のリセット（θ・軌跡・バッチのみ初期化。データは再生成しない）
+const resetOptim = () => {
+  tSGD = [...INIT]; tGD = [...INIT];
+  pathSGD = [[...INIT]]; pathGD = [[...INIT]];
+  stepN = 0;
+  batch = sampleBatch();
+  bGrid = makeGrid(batch);
+};
+
+// 初回のみ両方を呼ぶ
+const init = () => { initData(); resetOptim(); };
+
+// ─────────────────────────────────────────────
+// 3パネル描画
+// ─────────────────────────────────────────────
+const dc = document.getElementById('cvD').getContext('2d');
+const lc = document.getElementById('cvL').getContext('2d');
+const tc = document.getElementById('cvT').getContext('2d');
+
+const renderData = () => {
+  dc.fillStyle = '#0d1b2a'; dc.fillRect(0, 0, CW, CH);
+  drawGrid(dc);
+  for (const p of allData) {
+    const inB = batch.includes(p);
+    dc.beginPath();
+    dc.arc(px(p.x), py(p.y), inB ? 7 : 5, 0, Math.PI * 2);
+    dc.fillStyle = inB ? '#fbbf24' : (p.g === 'A' ? '#60a5fa' : '#f87171');
+    dc.strokeStyle = inB ? 'white' : 'rgba(255,255,255,0.25)';
+    dc.lineWidth = inB ? 1.5 : 0.8;
+    dc.fill(); dc.stroke();
+  }
+  // SGD の現在位置
+  drawDot(dc, tSGD, '#fb923c', 8);
+  dc.fillStyle = '#fb923c'; dc.font = 'bold 10px sans-serif';
+  dc.fillText('θ', px(tSGD[0]) + 10, py(tSGD[1]) + 4);
+};
+
+const renderLoss = () => {
+  lc.fillStyle = '#0d1b2a'; lc.fillRect(0, 0, CW, CH);
+  drawHeatmap(lc, bGrid);
+  drawGrid(lc);
+
+  // 勾配の逆方向（= 更新方向）を矢印で表示
+  const [gx, gy] = gradAt(tSGD, batch);
+  const gmag = Math.sqrt(gx*gx + gy*gy);
+  if (gmag > 1e-6) {
+    const scale = 55;
+    const ox = px(tSGD[0]), oy = py(tSGD[1]);
+    // キャンバスでは y 軸が反転しているため dy_canvas = +gy (param)
+    const ex = ox - gx / gmag * scale;
+    const ey = oy + gy / gmag * scale;
+    drawArrow(lc, ox, oy, ex, ey, '#4ade80', 2.5);
+  }
+
+  drawDot(lc, tSGD, '#fb923c', 7);
+
+  lc.fillStyle = 'rgba(255,255,255,0.55)'; lc.font = '10px sans-serif';
+  lc.fillText(`ミニバッチ損失: ${lossAt(tSGD, batch).toFixed(4)}`, 6, 16);
+  lc.fillStyle = '#4ade80';
+  lc.fillText('↑ 緑矢印 = この方向に θ が移動', 6, CH - 8);
+};
+
+const renderTraj = () => {
+  tc.fillStyle = '#0d1b2a'; tc.fillRect(0, 0, CW, CH);
+  drawHeatmap(tc, fGrid, 0.72);
+  drawGrid(tc);
+
+  drawPath(tc, pathGD,  '#60a5fa', false);
+  drawPath(tc, pathSGD, '#fb923c', true);
+
+  // スタート地点
+  tc.beginPath(); tc.arc(px(INIT[0]), py(INIT[1]), 5, 0, Math.PI*2);
+  tc.fillStyle = 'white'; tc.fill();
+
+  drawDot(tc, tGD,  '#60a5fa', 7);
+  drawDot(tc, tSGD, '#fb923c', 7);
+
+  tc.font = '10px sans-serif';
+  tc.fillStyle = '#60a5fa'; tc.fillText('─ 全データGD',     6, 16);
+  tc.fillStyle = '#fb923c'; tc.fillText('‐‐ ミニバッチSGD', 6, 30);
+  tc.fillStyle = 'white';   tc.fillText('● スタート',        6, 44);
+};
+
+// ─────────────────────────────────────────────
+// 統計・解説
+// ─────────────────────────────────────────────
+const updateStats = () => {
+  const ls = lossAt(tSGD, allData).toFixed(4);
+  const lg = lossAt(tGD,  allData).toFixed(4);
+  document.getElementById('stats').textContent =
+    `ステップ: ${stepN} / ${MAX_STEPS}　|　` +
+    `θ(SGD) = (${tSGD[0].toFixed(2)}, ${tSGD[1].toFixed(2)})  全損失: ${ls}　|　` +
+    `θ(GD)  = (${tGD[0].toFixed(2)},  ${tGD[1].toFixed(2)})  全損失: ${lg}`;
+};
+
+const updateExpl = () => {
+  const nA = batch.filter(p => p.g === 'A').length;
+  const nB = batch.filter(p => p.g === 'B').length;
+  const bs = batch.length;
+
+  // θ がバリアを越えたかどうか（A側に入ったか）
+  const pastBarrier = tSGD[0] < 0.0;
+
+  let msg = `<strong style="color:#fbbf24">📌 ステップ ${stepN}：</strong>`;
+  msg += `今回のミニバッチは <strong>${bs}点</strong>（A: ${nA}点, B: ${nB}点）。`;
+
+  if (pastBarrier) {
+    msg += `　<strong style="color:#4ade80">✓ θ(SGD) がバリアを越え、大域最適（クラスタA）側に入りました！</strong>`
+         + `　ミニバッチの揺らぎが蓄積してバリアを突破しました。あとはAへ収束していきます。`;
+  } else if (nA > nB * 1.5) {
+    msg += `　<span style="color:#93c5fd">Aが多いバッチ</span>：損失面がA側に引き寄せられ、A方向への大きな一歩が踏み出されます。`;
+  } else if (nB > nA * 1.5) {
+    msg += `　<span style="color:#fca5a5">Bが多いバッチ</span>：B方向に引き戻されます。ランダムな揺らぎが積み重なることで、脱出チャンスが生まれます。`;
+  } else {
+    msg += `　混合バッチ：勾配のばらつきが脱出の「揺らぎ」をつくっています。`;
+  }
+
+  // 全データGDとの比較コメント
+  const gdPast = tGD[0] < 0.0;
+  if (stepN >= 20 && !gdPast) {
+    msg += `　<span style="color:#60a5fa">全データGD（青）はバリア付近で動けていません</span>（揺らぎがほぼゼロ）。`;
+  }
+  if (stepN === MAX_STEPS) {
+    msg += `　<em style="color:#fbbf24">（↺リセット後にバッチサイズ30にすると全データGDと同じ挙動になります）</em>`;
+  }
+
+  document.getElementById('expl').innerHTML = msg;
+};
+
+const renderAll = () => {
+  renderData();
+  renderLoss();
+  renderTraj();
+  updateStats();
+  updateExpl();
+};
+
+// ─────────────────────────────────────────────
+// ステップ処理
+// ─────────────────────────────────────────────
+const doStep = () => {
+  if (stepN >= MAX_STEPS) return;
+  const lr = getLR();
+
+  // ミニバッチSGD 更新
+  const [bgx, bgy] = gradAt(tSGD, batch);
+  tSGD = [clamp(tSGD[0] - lr*bgx), clamp(tSGD[1] - lr*bgy)];
+  pathSGD.push([...tSGD]);
+
+  // 全データ GD 更新
+  const [fgx, fgy] = gradAt(tGD, allData);
+  tGD = [clamp(tGD[0] - lr*fgx), clamp(tGD[1] - lr*fgy)];
+  pathGD.push([...tGD]);
+
+  stepN++;
+
+  // 次のミニバッチをサンプリングして損失面を更新
+  batch = sampleBatch();
+  bGrid = makeGrid(batch);
+
+  renderAll();
+};
+
+// ─────────────────────────────────────────────
+// ボタン・スライダー
+// ─────────────────────────────────────────────
+let timer = null, playing = false;
+
+document.getElementById('btnStep').onclick = () => doStep();
+
+document.getElementById('btnAuto').onclick = function () {
+  if (playing) {
+    clearInterval(timer); playing = false;
+    this.textContent = '▶ 自動再生'; this.classList.remove('on');
+  } else {
+    playing = true;
+    this.textContent = '⏸ 一時停止'; this.classList.add('on');
+    timer = setInterval(() => {
+      doStep();
+      if (stepN >= MAX_STEPS) {
+        clearInterval(timer); playing = false;
+        document.getElementById('btnAuto').textContent = '▶ 自動再生';
+        document.getElementById('btnAuto').classList.remove('on');
+      }
+    }, 80);
+  }
+};
+
+document.getElementById('btnReset').onclick = () => {
+  if (timer) { clearInterval(timer); playing = false; }
+  document.getElementById('btnAuto').textContent = '▶ 自動再生';
+  document.getElementById('btnAuto').classList.remove('on');
+  resetOptim(); renderAll();  // データは変えずθのみリセット → ③のヒートマップは変化しない
+};
+
+document.getElementById('sBS').oninput = function () {
+  document.getElementById('vBS').textContent = this.value;
+  batch = sampleBatch();
+  bGrid = makeGrid(batch);
+  renderAll();
+};
+
+document.getElementById('sLR').oninput = function () {
+  document.getElementById('vLR').textContent = (this.value * 0.01).toFixed(2);
+};
+
+// ─────────────────────────────────────────────
+// 初期化
+// ─────────────────────────────────────────────
+init();
+renderAll();
+</script>
+</body>
+</html>
